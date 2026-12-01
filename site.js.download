@@ -1,0 +1,519 @@
+/* Native calendar and reference library enhancements. */
+(() => {
+  'use strict';
+  const settings = window.cstSettings || {};
+  const months = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+  const home = settings.home || new URL('./', window.location.href).href;
+  const currentSlug = () => { const date = new Date(); return `${date.getDate()}-${months[date.getMonth()]}`; };
+  const dateUrl = slug => new URL(`${slug}/`, home).href;
+  let requestSerial = 0;
+  let pendingCalendarSlug;
+  let midnightTimer;
+
+  function todayLinks() {
+    const slug = currentSlug();
+    document.querySelectorAll('[data-cst-today-link]').forEach(link => { link.href = dateUrl(slug); });
+    return slug;
+  }
+
+  function adjacentSlug(slug, offset) {
+    const [day, month] = slug.split('-');
+    let year = new Date().getFullYear();
+    if (month === 'february' && Number(day) === 29 && new Date(year, 1, 29).getMonth() !== 1) year = 2000;
+    const date = new Date(year, months.indexOf(month), Number(day) + offset);
+    return `${date.getDate()}-${months[date.getMonth()]}`;
+  }
+
+  async function refreshCalendar() {
+    const slug = todayLinks();
+    if (document.querySelector('[data-cst-today-redirect]')) { window.location.replace(dateUrl(slug)); return; }
+    const region = document.querySelector('[data-cst-home] [data-cst-calendar-region]');
+    if (!region || !settings.calendarEndpoint) return;
+    if (pendingCalendarSlug === slug) return;
+    if (region.dataset.day === slug && !pendingCalendarSlug && !region.querySelector('.cs-calendar-error')) return;
+    const serial = ++requestSerial;
+    pendingCalendarSlug = slug;
+    const status = document.querySelector('[data-cst-calendar-status]');
+    const artwork = document.querySelector('[data-cst-home] [data-cst-calendar-artwork]');
+    const localDate = new Date();
+    const localMonth = months[localDate.getMonth()];
+    const monthLabel = localMonth.charAt(0).toUpperCase() + localMonth.slice(1);
+    const currentLabels = {'[data-cst-date-day]': localDate.getDate(), '[data-cst-date-month]': monthLabel, '[data-cst-date-label]': `${monthLabel} ${localDate.getDate()}`};
+    Object.entries(currentLabels).forEach(([selector, value]) => { const node = document.querySelector(selector); if (node) node.textContent = value; });
+    const mismatchedDay = region.dataset.day !== slug;
+    if (mismatchedDay) {
+      if (artwork) artwork.replaceChildren();
+      detachCalendarPager(region);
+      const loading = document.createElement('p'); loading.className = 'cs-calendar-error'; loading.textContent = 'Loading today’s calendar…'; loading.setAttribute('role', 'status');
+      region.replaceChildren(loading);
+    }
+    try {
+      const response = await fetch(new URL(slug, settings.calendarEndpoint), {credentials: 'same-origin', cache: 'no-store', headers: {'Accept': 'application/json'}});
+      if (!response.ok) throw new Error('Calendar unavailable');
+      const calendar = await response.json();
+      if (serial !== requestSerial) return;
+      if (calendar.slug !== currentSlug() || typeof calendar.html !== 'string') throw new Error('Calendar response mismatch');
+      // HTML comes only from our public, same-origin WordPress calendar renderer.
+      const previousPagerState = detachCalendarPager(region);
+      const sameDay = region.dataset.day === calendar.slug;
+      region.innerHTML = calendar.html;
+      if (artwork && typeof calendar.artwork === 'string') artwork.innerHTML = calendar.artwork;
+      region.dataset.day = calendar.slug;
+      calendarListPagination(region, sameDay ? previousPagerState : undefined);
+      const selectors = {'[data-cst-date-day]': calendar.day, '[data-cst-date-month]': calendar.month, '[data-cst-date-label]': calendar.label};
+      Object.entries(selectors).forEach(([selector, value]) => { const node = document.querySelector(selector); if (node) node.textContent = value; });
+      const controls = document.querySelector('[data-cst-home] .cs-day-controls');
+      if (controls) {
+        const previous = controls.querySelector('[aria-label="Previous day"]');
+        const next = controls.querySelector('[aria-label="Next day"]');
+        if (previous) previous.href = dateUrl(adjacentSlug(calendar.slug, -1));
+        if (next) next.href = dateUrl(adjacentSlug(calendar.slug, 1));
+      }
+      if (status) status.textContent = '';
+    } catch (_error) {
+      if (serial !== requestSerial || region.dataset.day === slug) return;
+      const warning = document.createElement('p'); warning.className = 'cs-calendar-error'; warning.setAttribute('role', 'status');
+      warning.append(document.createTextNode('Today’s calendar could not refresh. '));
+      const link = document.createElement('a'); link.href = dateUrl(slug); link.textContent = 'Open today’s complete date page.'; warning.append(link);
+      region.replaceChildren(warning);
+      if (status) status.textContent = '';
+    } finally {
+      if (serial === requestSerial) pendingCalendarSlug = undefined;
+    }
+  }
+
+  function scheduleMidnight() {
+    clearTimeout(midnightTimer);
+    const now = new Date(); const next = new Date(now); next.setHours(24, 0, 1, 0);
+    midnightTimer = setTimeout(() => { refreshCalendar(); scheduleMidnight(); }, next.getTime() - now.getTime());
+  }
+
+  const numericTitle = '0–9';
+  const listPageSize = 50;
+  const listPagers = new Set();
+  const calendarPagers = new WeakMap();
+  const referenceText = text => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+  const searchTerms = text => referenceText(text).trim().split(/\s+/).filter(Boolean);
+
+  const listRows = list => [...list.children].filter(node => node.tagName === 'LI');
+
+  function createListPager(list, allRows, label, {showAll = false, initialState = {}} = {}) {
+    const status = document.createElement('p');
+    status.className = 'cst-legacy-list-status cst-client-list-status';
+    status.tabIndex = -1;
+    const controls = document.createElement('nav');
+    controls.className = 'cst-legacy-pagination cst-client-pagination';
+    controls.setAttribute('aria-label', label);
+    list.before(status);
+    list.after(controls);
+
+    const orderedValues = new Map();
+    if (list.tagName === 'OL') {
+      const direction = list.reversed ? -1 : 1;
+      let number = list.reversed && !list.hasAttribute('start') ? allRows.length : list.start;
+      allRows.forEach(row => {
+        if (/^[+-]?\d+$/.test(row.getAttribute('value')?.trim() || '')) number = row.value;
+        orderedValues.set(row, number);
+        number += direction;
+      });
+    }
+
+    let rows = allRows;
+    let page = initialState.page || 1;
+    let expanded = initialState.expanded || false;
+
+    function addButton(text, ariaLabel, action, className) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = text;
+      if (ariaLabel) button.setAttribute('aria-label', ariaLabel);
+      if (className) button.className = className;
+      button.addEventListener('click', action);
+      controls.append(button);
+    }
+
+    function openPage(next) {
+      page = next;
+      render();
+      status.focus();
+    }
+
+    function render() {
+      const pages = Math.max(1, Math.ceil(rows.length / listPageSize));
+      page = Math.min(page, pages);
+      const offset = expanded ? 0 : (page - 1) * listPageSize;
+      const visible = new Set(expanded ? rows : rows.slice(offset, offset + listPageSize));
+      allRows.forEach(row => { row.hidden = !visible.has(row); });
+      if (visible.size && orderedValues.size) list.start = orderedValues.get(rows[offset]);
+
+      status.hidden = controls.hidden = pages === 1;
+      controls.replaceChildren();
+      if (pages === 1) return;
+
+      const first = offset + 1;
+      const last = offset + visible.size;
+      const range = last > first ? `${first.toLocaleString()}–${last.toLocaleString()}` : first.toLocaleString();
+      status.textContent = expanded ? `${rows.length.toLocaleString()} results (all shown)` : `${range} of ${rows.length.toLocaleString()} results`;
+      if (!expanded) {
+        if (page > 1) addButton('Previous', 'Previous page', () => openPage(page - 1));
+        const numbers = pages <= 7 ? Array.from({length: pages}, (_, index) => index + 1)
+          : [...new Set([1, page - 1, page, page + 1, pages].filter(number => number >= 1 && number <= pages))];
+        let previous = 0;
+        numbers.forEach(number => {
+          if (number > previous + 1) {
+            const gap = document.createElement('span');
+            gap.className = 'cst-legacy-page-gap';
+            gap.setAttribute('aria-hidden', 'true');
+            gap.textContent = '…';
+            controls.append(gap);
+          }
+          const text = number.toLocaleString();
+          if (number === page) {
+            const current = document.createElement('span');
+            current.className = 'cst-legacy-page-current';
+            current.setAttribute('aria-current', 'page');
+            current.setAttribute('aria-label', `Page ${text}`);
+            current.textContent = text;
+            controls.append(current);
+          } else {
+            addButton(text, `Page ${text}`, () => openPage(number));
+          }
+          previous = number;
+        });
+        if (page < pages) addButton('Next', 'Next page', () => openPage(page + 1));
+      }
+      if (showAll) {
+        addButton(expanded ? 'Show 50 per page' : 'Show all', '', () => {
+          expanded = !expanded;
+          openPage(1);
+        }, 'cst-client-show-all');
+      }
+    }
+
+    const pager = {
+      get state() { return {page, expanded}; },
+      reset(matches) {
+        rows = matches;
+        page = 1;
+        expanded = false;
+        render();
+      },
+      reveal(target) {
+        if (expanded) return false;
+        const index = rows.findIndex(row => row.contains(target));
+        const next = Math.floor(index / listPageSize) + 1;
+        if (index < 0 || next === page) return false;
+        page = next;
+        render();
+        return true;
+      },
+    };
+    listPagers.add(pager);
+    render();
+    return pager;
+  }
+
+  function revealListFragment() {
+    if (!window.location.hash) return;
+    let fragment = window.location.hash.slice(1);
+    try { fragment = decodeURIComponent(fragment); } catch (_error) { /* Keep literal fragments. */ }
+    const target = document.getElementById(fragment) || document.getElementsByName(fragment)[0];
+    if (!target) return;
+    let revealed = false;
+    listPagers.forEach(pager => { if (pager.reveal(target)) revealed = true; });
+    if (revealed) target.scrollIntoView();
+  }
+
+  function calendarListPagination(root, initialState) {
+    root.querySelectorAll('.cst-native-day-list').forEach(list => {
+      const rows = listRows(list);
+      if (rows.length > listPageSize) {
+        calendarPagers.set(list, createListPager(list, rows, 'Feast-day pages', {showAll: true, initialState}));
+      }
+    });
+  }
+
+  function detachCalendarPager(region) {
+    const list = region.querySelector('.cst-native-day-list');
+    const pager = list && calendarPagers.get(list);
+    if (pager) listPagers.delete(pager);
+    return pager?.state;
+  }
+
+  function combineLetterColumns() {
+    document.querySelectorAll('.cs-article .cst-alphabet-navigation').forEach(navigation => {
+      if (!navigation.querySelector('[aria-current="page"]')) return;
+      const table = navigation.nextElementSibling;
+      if (table?.tagName !== 'TABLE' || table.rows.length !== 1 || table.caption) return;
+      const row = table.rows[0];
+      const cells = [...row.cells];
+      if (cells.length !== 2) return;
+      const lists = cells.map(cell => cell.firstElementChild);
+      const [first, second] = lists;
+      if (cells.some((cell, index) => lists[index]?.tagName !== 'UL' || cell.children.length !== 1
+        || cell.textContent.trim() !== lists[index].textContent.trim())) return;
+      if ([table, ...table.children, row, ...cells, ...lists].some(node => node.hasAttribute('id') || node.hasAttribute('name'))) return;
+      if (listRows(first).length + listRows(second).length <= listPageSize) return;
+      // These letter directories are one alphabetized list split across two
+      // table cells in the archive. Page that list in its original order.
+      first.append(...second.childNodes);
+      first.classList.add('cst-letter-results');
+      table.replaceWith(first);
+    });
+  }
+
+  function archiveListPagination() {
+    combineLetterColumns();
+    document.querySelectorAll('.cs-article ul, .cs-article ol').forEach(list => {
+      if (list.closest('nav, .cst-legacy-collection, [data-cst-sources], [data-cst-ebooks], [data-cst-continuous], .cst-native-day-list')) return;
+      const rows = listRows(list).filter(row => !row.hidden);
+      if (rows.length <= listPageSize) return;
+      // The imported Confirmation index puts each name's saint list beside
+      // its parent list item. Keep the name and its saints on the same page.
+      rows.forEach(row => {
+        const saints = row.nextElementSibling;
+        if (saints?.matches('ul.lcp_catlist')) row.append(saints);
+      });
+      createListPager(list, rows, 'Collection pages');
+    });
+  }
+
+  function titleInitial(title) {
+    const first = referenceText(title).match(/^[^\p{L}\p{N}]*([a-z0-9])/u)?.[1];
+    return first && (/\d/.test(first) ? numericTitle : first.toUpperCase());
+  }
+
+  function titleAlphabet(initials, onChange) {
+    const node = document.createElement('fieldset');
+    node.className = 'cst-source-alphabet';
+    const label = document.createElement('legend');
+    label.textContent = 'Browse by title initial';
+    const buttons = document.createElement('div');
+    node.append(label, buttons);
+    let activeButton;
+    function select(button) {
+      activeButton?.setAttribute('aria-pressed', 'false');
+      button.setAttribute('aria-pressed', 'true');
+      activeButton = button;
+    }
+    ['All', numericTitle, ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'].forEach(initial => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = button.value = initial;
+      button.disabled = initial !== 'All' && !initials.has(initial);
+      button.setAttribute('aria-pressed', 'false');
+      if (initial === 'All') {
+        button.setAttribute('aria-label', 'All titles');
+        select(button);
+      }
+      if (initial === numericTitle) button.setAttribute('aria-label', 'Titles beginning with a number');
+      button.addEventListener('click', () => { select(button); onChange(); });
+      buttons.append(button);
+    });
+    return {node, get value() { return activeButton.value; }, reset() { select(buttons.firstElementChild); }};
+  }
+
+  function sourceSearch() {
+    const root = document.querySelector('[data-cst-sources]');
+    const input = document.querySelector('[data-cst-source-query]');
+    const status = document.querySelector('[data-cst-source-status]');
+    if (!root || !input) return;
+    const initials = new Set();
+    const groups = [];
+    root.querySelectorAll('h2,h3').forEach(heading => {
+      if (!/Books and Printed Material|Software Tools/i.test(heading.textContent)) return;
+      let list = heading.nextElementSibling;
+      while (list && list.tagName !== 'UL' && !/^H[23]$/.test(list.tagName)) list = list.nextElementSibling;
+      if (!list || list.tagName !== 'UL') return;
+      const rows = listRows(list);
+      const records = rows.map(node => {
+        const title = node.querySelector(':scope > ins, :scope > a')?.textContent || node.textContent;
+        const initial = titleInitial(title);
+        if (initial) initials.add(initial);
+        return {node, text: referenceText(node.textContent), initial};
+      });
+      if (records.length) {
+        const pager = rows.length > listPageSize ? createListPager(list, rows, `${heading.textContent.trim()} pages`) : null;
+        groups.push({heading, list, records, pager});
+      }
+    });
+    if (!groups.length) return;
+
+    const alphabet = titleAlphabet(initials, filter);
+    if (status) status.before(alphabet.node);
+    else input.after(alphabet.node);
+
+    function filter() {
+      const terms = searchTerms(input.value);
+      const selected = alphabet.value;
+      let visible = 0;
+      groups.forEach(({heading, list, records, pager}) => {
+        const matches = records.filter(({text, initial}) =>
+          (selected === 'All' || selected === initial) && terms.every(term => text.includes(term))
+        );
+        if (pager) pager.reset(matches.map(record => record.node));
+        else {
+          const visible = new Set(matches);
+          records.forEach(record => { record.node.hidden = !visible.has(record); });
+        }
+        heading.hidden = list.hidden = matches.length === 0;
+        visible += matches.length;
+      });
+      if (status) {
+        const initial = selected === numericTitle ? ' beginning with a number' : ` beginning with ${selected}`;
+        status.textContent = `${visible.toLocaleString()} ${visible === 1 ? 'source' : 'sources'}${selected === 'All' ? '' : initial}${terms.length ? ' matching your search' : ''}`;
+      }
+    }
+    input.addEventListener('input', filter); filter();
+  }
+
+  function ebookCatalog() {
+    const article = document.querySelector('[data-cst-ebooks]');
+    const controls = article?.querySelector('.cst-ebook-controls');
+    const list = article?.querySelector('ul.wp-block-list > li > a[href*="/ebooks/download/"]')?.closest('ul');
+    if (!controls || !list) return;
+
+    const input = controls.querySelector('[data-cst-ebook-query]');
+    const author = controls.querySelector('[data-cst-ebook-author]');
+    const topic = controls.querySelector('[data-cst-ebook-topic]');
+    const sort = controls.querySelector('[data-cst-ebook-sort]');
+    const summary = controls.querySelector('.cst-ebook-summary');
+    const status = controls.querySelector('.cst-ebook-status');
+    const clear = controls.querySelector('.cst-ebook-clear');
+    const downloadPath = new URL('ebooks/download/', home).pathname;
+    const bookText = text => text.replace(/['‘’]/g, '').replace(/[-\u2010-\u2015]/g, ' ');
+    const authors = new Map();
+    const topics = new Map(Object.entries(settings.ebookTopics || {}).map(([label, books]) => [label, new Set(books)]));
+    const records = [];
+    Array.from(list.children).forEach(node => {
+      const link = node.querySelector(':scope > a');
+      if (!link?.pathname.startsWith(downloadPath)) return;
+      const title = link.textContent.trim();
+      const credit = node.textContent.trim().slice(title.length).replace(/^\s*—\s*/, '').trim();
+      const authorKey = credit ? `name:${credit.toLowerCase()}` : 'uncredited';
+      if (!authors.has(authorKey)) authors.set(authorKey, credit);
+      let filename = '';
+      try { filename = decodeURIComponent(link.pathname.slice(downloadPath.length).replace(/\/$/, '')); }
+      catch (_error) { /* A malformed link has no matching topic. */ }
+      records.push({node, title, credit, authorKey, filename, initial: titleInitial(title), text: referenceText(bookText(`${title} ${credit}`))});
+    });
+    if (!records.length) return;
+
+    const compare = new Intl.Collator('en', {sensitivity: 'base', numeric: true, ignorePunctuation: true}).compare;
+    [...authors].filter(([, name]) => name).sort(([, a], [, b]) => compare(a, b))
+      .forEach(([key, name]) => author.add(new Option(name, key)));
+    if (authors.has('uncredited')) author.add(new Option('Author not listed', 'uncredited'));
+    topics.forEach((books, label) => {
+      if (records.some(record => books.has(record.filename))) topic.add(new Option(label, label));
+    });
+    if (topic.options.length === 1) topic.closest('label').hidden = true;
+
+    const alphabet = titleAlphabet(new Set(records.map(record => record.initial)), filter);
+    summary.before(alphabet.node);
+    list.before(controls);
+    list.classList.add('cst-ebook-list');
+    controls.hidden = false;
+    const pager = createListPager(list, records.map(record => record.node), 'E-book pages');
+
+    function sortBooks() {
+      const order = sort.value;
+      records.sort((a, b) => {
+        const byTitle = compare(a.title, b.title);
+        if (order === 'author') {
+          return Number(!a.credit) - Number(!b.credit) || compare(a.credit, b.credit) || byTitle;
+        }
+        return order === 'title-desc' ? -byTitle : byTitle;
+      });
+      list.append(...records.map(record => record.node));
+    }
+
+    function filter() {
+      const terms = searchTerms(bookText(input.value));
+      const letter = alphabet.value;
+      const selectedAuthor = author.value;
+      const selectedTopic = topics.get(topic.value);
+      const matches = records.filter(record =>
+        (letter === 'All' || record.initial === letter)
+          && (!selectedAuthor || record.authorKey === selectedAuthor)
+          && (!selectedTopic || selectedTopic.has(record.filename))
+          && terms.every(term => record.text.includes(term))
+      );
+      pager.reset(matches.map(record => record.node));
+      const count = matches.length;
+      list.hidden = count === 0;
+      status.textContent = count === records.length ? `${count} e-books`
+        : count ? `${count} of ${records.length} e-books` : 'No e-books match. Try clearing the filters.';
+      clear.disabled = !input.value && letter === 'All' && !selectedAuthor && !selectedTopic && sort.value === 'title';
+    }
+
+    input.addEventListener('input', filter);
+    author.addEventListener('change', filter);
+    topic.addEventListener('change', filter);
+    sort.addEventListener('change', () => { sortBooks(); filter(); });
+    clear.addEventListener('click', () => {
+      input.value = author.value = topic.value = '';
+      sort.value = 'title';
+      alphabet.reset();
+      input.focus();
+      sortBooks();
+      filter();
+    });
+    sortBooks();
+    filter();
+  }
+
+  function entryOutline() {
+    const article = document.querySelector('article.cs-article');
+    const outline = document.querySelector('[data-cst-entry-outline]');
+    if (!article || !outline) return;
+    const headings = Array.from(article.querySelectorAll('h2,h3,em > ins')).map(node => node.tagName === 'INS' ? node.parentElement : node).filter(node => node.textContent.trim().length > 0 && node.textContent.trim().length < 90);
+    const selected = [...new Set([...headings.slice(0, 6), ...headings.filter(node => /Additional Information|Further Information|Readings|MLA Citation/i.test(node.textContent))])];
+    if (!selected.length) return;
+    const label = document.createElement('span'); label.className = 'cs-kicker'; label.textContent = 'In this entry'; outline.append(label);
+    selected.forEach((heading, index) => {
+      if (!heading.id) heading.id = `cst-entry-section-${index}`;
+      const link = document.createElement('a'); link.href = `#${heading.id}`; link.textContent = heading.textContent.trim(); outline.append(link);
+    });
+    outline.hidden = false;
+  }
+
+  function shareTools() {
+    document.querySelectorAll('[data-cst-share-url]').forEach(tools => {
+      const url = tools.dataset.cstShareUrl;
+      const title = tools.dataset.cstShareTitle || document.title;
+      const status = tools.querySelector('[data-cst-share-status]');
+      const nativeButton = tools.querySelector('[data-cst-share-native]');
+      const copyButton = tools.querySelector('[data-cst-copy-link]');
+      const report = message => { if (status) status.textContent = message; };
+      if (nativeButton && typeof navigator.share === 'function') {
+        nativeButton.hidden = false;
+        nativeButton.addEventListener('click', async () => {
+          try { await navigator.share({title, url}); report(''); }
+          catch (error) { if (error.name !== 'AbortError') report('Choose Copy link, Email, or Facebook to share this entry.'); }
+        });
+      }
+      if (copyButton) copyButton.addEventListener('click', async () => {
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+          await navigator.clipboard.writeText(url);
+          report('Link copied.');
+        } catch (_error) {
+          // Keep the public URL selectable when the browser denies clipboard access.
+          report(`Copy this link: ${url}`);
+        }
+      });
+    });
+  }
+
+  function init() {
+    todayLinks(); calendarListPagination(document); refreshCalendar(); scheduleMidnight();
+    sourceSearch(); ebookCatalog(); archiveListPagination(); entryOutline(); shareTools(); revealListFragment();
+    window.addEventListener('hashchange', revealListFragment);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) { refreshCalendar(); scheduleMidnight(); } });
+    document.querySelectorAll('.cs-article img').forEach(image => {
+      image.addEventListener('error', () => { image.hidden = true; });
+      if (image.complete && image.naturalWidth === 0) image.hidden = true;
+    });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, {once: true}); else init();
+})();
